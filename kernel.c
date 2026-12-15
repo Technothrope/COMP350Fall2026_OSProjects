@@ -22,48 +22,25 @@ void readSector(char*, int);
  * integer parameters corresponding to the CPU registers AX, BX, CX, and DX
  * pushed onto the stack by _interrupt21ServiceRoutine in kernel.asm. */
 void handleInterrupt21(int, int, int, int);
+/* Prototype for Project C, Step 1:
+ * Reads a file from the disk file system into buffer and stores the number
+ * of 512-byte sectors read into the integer pointed to by sectorsRead. */
+void readFile(char*, char*, int*);
+/* Prototypes for Project C, Step 2:
+ * Loads an executable file into segment 0x2000 and transfers CPU control to it. */
+void executeProgram(char*);
+void launchProgram(int);
+/* Prototype for Project C, Step 3:
+ * Terminates the currently running user program. */
+void terminate();
 
 main()
 {
-	/*Local variable declaration for bcc requirements. */
-	char line[80];
-	char buffer[512]; /* 512-byte array to hold one full disk sector */
-
-	putInMemory(0xb800, 0, 't');
-	printString("Hello World");
-
-	/*Move cursor to next line for next step. */
-	printChar(0xd);
-	printChar(0xa);
-
-	/*Print a prompt, capture input, echo it back. */
-	printString("Enter a line: ");
-	readString(line);
-	printString(line);
-
-	/* Test: read sector 30 (message.txt) and print it */
-	readSector(buffer, 30);
-	printString(buffer);
-
-	/* Move cursor to column 0 on a fresh line before the Step 4 message,
-	 * because message.txt does not end with a BIOS carriage return (0xd) */
-	printChar(0xd);
-	printChar(0xa);
-
-	/* Project B, Steps 4 & 5: register the 0x21 interrupt handler, then print
-	 * "Hello Middle Earth" via interrupt 0x21 (AX = 0 -> printString) */
+	/* Initialize interrupt 0x21 vector and execute shell via AX = 4 */
 	makeInterrupt21();
-	interrupt(0x21, 0, "Hello Middle Earth", 0, 0);
+	interrupt(0x21, 4, "shell", 0, 0);
 
-	/* Move to a fresh line before waiting for Step 5 keyboard input */
-	printChar(0xd);
-	printChar(0xa);
-
-	/* Project B, Step 5 test: read a line via AX = 1 (readString), then echo
-	 * it back via AX = 0 (printString), reusing line[80] declared above */
-	interrupt(0x21, 1, line, 0, 0);
-	interrupt(0x21, 0, line, 0, 0);
-
+	/* executeProgram does not return when shell is found and launched */
 	/* Infinite loop keeps the kernel halted so it does not crash the simulator */
 	while (1){}
 }
@@ -199,7 +176,10 @@ void readSector(char* buffer, int sector)
  *   ax == 0 : printString  (bx = address of null-terminated string)
  *   ax == 1 : readString   (bx = address of 80+ byte input buffer)
  *   ax == 2 : readSector   (bx = address of 512+ byte buffer, cx = sector #)
- *   ax >= 3 : prints an error message for unsupported service numbers */
+ *   ax == 3 : readFile     (bx = filename, cx = buffer, dx = &sectorsRead)
+ *   ax == 4 : executeProgram (bx = address of program name string)
+ *   ax == 5 : terminate      (terminates the current user program)
+ *   ax >= 6 : prints an error message for unsupported service numbers */
 void handleInterrupt21(int ax, int bx, int cx, int dx)
 {
 	if (ax == 0)
@@ -217,9 +197,131 @@ void handleInterrupt21(int ax, int bx, int cx, int dx)
 		/* Read disk sector cx into the 512-byte buffer address in bx */
 		readSector((char*)bx, cx);
 	}
+	else if (ax == 3)
+	{
+		readFile((char*)bx, (char*)cx, (int*)dx);
+	}
+	else if (ax == 4)
+	{
+		executeProgram((char*)bx);
+	}
+	else if (ax == 5)
+	{
+		terminate();
+	}
 	else
 	{
-		/* Handles ax >= 3 (and any invalid negative service codes) */
+		/* Handles ax >= 6 (and any invalid negative service codes) */
 		printString("Error: invalid interrupt 0x21 call");
 	}
+}
+
+/* readFile implementation:
+ * Searches the Directory at sector 2 (16 entries of 32 bytes each) for a
+ * 6-character match with filename. If found, loads each listed sector into
+ * buffer (advancing buffer by 512 bytes per sector) and records the count in
+ * *sectorsRead. If not found, sets *sectorsRead to 0 and returns. */
+void readFile(char* filename, char* buffer, int* sectorsRead)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	char dir[512];
+	int fileentry;
+	int i;
+	int match;
+	int sector;
+
+	/* Default to 0 sectors read in case the file is not found */
+	*sectorsRead = 0;
+
+	/* Load the Directory (sector 2) into dir */
+	readSector(dir, 2);
+
+	/* Step through all 16 directory entries (32 bytes per entry = 512 bytes) */
+	for (fileentry = 0; fileentry < 512; fileentry = fileentry + 32)
+	{
+		/* Skip empty directory slots (first byte == 0) */
+		if (dir[fileentry] == 0)
+		{
+			continue;
+		}
+
+		/* Compare up to 6 filename characters against bytes 0..5 of the entry */
+		match = 1;
+		for (i = 0; i < 6; i++)
+		{
+			if (filename[i] != dir[fileentry + i])
+			{
+				match = 0;
+				break;
+			}
+			/* Stop early if both strings reach their null terminator before 6 chars */
+			if (filename[i] == 0)
+			{
+				break;
+			}
+		}
+
+		/* If all characters matched, read the file's sectors (bytes 6..31) */
+		if (match == 1)
+		{
+			for (i = 6; i < 32; i++)
+			{
+				/* Mask with 0xff so bcc signed chars >= 128 stay positive */
+				sector = dir[fileentry + i] & 0xff;
+				if (sector == 0)
+				{
+					break;
+				}
+				readSector(buffer, sector);
+				buffer = buffer + 512;
+				*sectorsRead = *sectorsRead + 1;
+			}
+			return;
+		}
+	}
+}
+
+/* executeProgram implementation:
+ * Reads the binary named by 'name' from disk into a local buffer, copies its
+ * loaded bytes into segment 0x2000 starting at offset 0x0000 via putInMemory,
+ * and calls launchProgram(0x2000) to transfer execution to the user program. */
+void executeProgram(char* name)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	char buffer[13312];
+	int sectorsRead;
+	int i;
+
+	/* Load the program file into buffer */
+	readFile(name, buffer, &sectorsRead);
+
+	/* Transfer and launch only if the file was found on disk */
+	if (sectorsRead > 0)
+	{
+		for (i = 0; i < sectorsRead * 512; i++)
+		{
+			putInMemory(0x2000, i, buffer[i]);
+		}
+
+		launchProgram(0x2000);
+	}
+}
+
+/* terminate implementation (Project C, Step 3):
+ * Reloads and executes the shell when a user program calls syscall(5).
+ * Builds "shell" in a local array so it does not depend on data memory
+ * belonging to the exiting user program. */
+void terminate()
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	char shellname[6];
+
+	shellname[0] = 's';
+	shellname[1] = 'h';
+	shellname[2] = 'e';
+	shellname[3] = 'l';
+	shellname[4] = 'l';
+	shellname[5] = '\0';
+
+	executeProgram(shellname);
 }
