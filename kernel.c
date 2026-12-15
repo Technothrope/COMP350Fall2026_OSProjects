@@ -1,0 +1,225 @@
+/* kernel.c TC Connors COMP350 Fall 2026 based off of 
+Dr. Margaret Black code */
+
+/* Function prototypes (declarations):
+ * Because main() must be the first function in kernel.c, these lines tell
+ * the bcc compiler each helper function's name, return type, and parameter
+ * type before main() calls them. */
+void printString(char*); /* Prints a null-terminated character array to the screen */
+void printChar(char);    /* Prints a single ASCII character at the cursor */
+/* Prototype for Step 2:
+ * Tells bcc that readString returns nothing (void) and accepts a pointer to
+ * the first element of a character array (minimum 80 bytes) where keyboard
+ * input will be stored. */
+void readString(char*);
+/* Prototype for Step 3:
+ * Tells bcc that readSector returns nothing (void) and takes two parameters:
+ * a character array (at least 512 bytes) to hold the sector data, and the
+ * integer sector number to read from diskc.img. */
+void readSector(char*, int);
+/* Prototype for Step 4:
+ * Tells bcc that handleInterrupt21 returns nothing (void) and accepts four
+ * integer parameters corresponding to the CPU registers AX, BX, CX, and DX
+ * pushed onto the stack by _interrupt21ServiceRoutine in kernel.asm. */
+void handleInterrupt21(int, int, int, int);
+
+main()
+{
+	/*Local variable declaration for bcc requirements. */
+	char line[80];
+	char buffer[512]; /* 512-byte array to hold one full disk sector */
+
+	putInMemory(0xb800, 0, 't');
+	printString("Hello World");
+
+	/*Move cursor to next line for next step. */
+	printChar(0xd);
+	printChar(0xa);
+
+	/*Print a prompt, capture input, echo it back. */
+	printString("Enter a line: ");
+	readString(line);
+	printString(line);
+
+	/* Test: read sector 30 (message.txt) and print it */
+	readSector(buffer, 30);
+	printString(buffer);
+
+	/* Move cursor to column 0 on a fresh line before the Step 4 message,
+	 * because message.txt does not end with a BIOS carriage return (0xd) */
+	printChar(0xd);
+	printChar(0xa);
+
+	/* Project B, Steps 4 & 5: register the 0x21 interrupt handler, then print
+	 * "Hello Middle Earth" via interrupt 0x21 (AX = 0 -> printString) */
+	makeInterrupt21();
+	interrupt(0x21, 0, "Hello Middle Earth", 0, 0);
+
+	/* Move to a fresh line before waiting for Step 5 keyboard input */
+	printChar(0xd);
+	printChar(0xa);
+
+	/* Project B, Step 5 test: read a line via AX = 1 (readString), then echo
+	 * it back via AX = 0 (printString), reusing line[80] declared above */
+	interrupt(0x21, 1, line, 0, 0);
+	interrupt(0x21, 0, line, 0, 0);
+
+	/* Infinite loop keeps the kernel halted so it does not crash the simulator */
+	while (1){}
+}
+
+/* printString implementation:
+ * Takes a pointer to the first character of a string (character array) and
+ * steps through it one index at a time. Each character is sent to printChar()
+ * until the loop encounters the null terminator (0x0) at the end of the string. */
+void printString(char* chars)
+{
+	int i;
+	i = 0;
+
+	/* Repeat until the end-of-string marker (0x0) is reached */
+	while (chars[i] != 0x0)
+	{
+		printChar(chars[i]); /* Print the current character */
+		i++;                 /* Move to the next element in the array */
+	}
+}
+
+/* printChar implementation:
+ * Invokes the assembly interrupt() routine to trigger BIOS video interrupt 0x10:
+ * - 0x10: BIOS video I/O interrupt number
+ * - 0xe * 256 + c: Combines AH = 0xE (print character at cursor) in the high
+ *   byte and AL = c (ASCII code of the character) in the low byte to form AX
+ * - 0, 0, 0: Unused BX, CX, and DX registers. */
+void printChar(char c)
+{
+	interrupt(0x10, 0xe * 256 + c, 0, 0, 0);
+}
+
+/* readString implementation:
+ * Reads keystrokes one at a time via BIOS interrupt 0x16, echoes visible
+ * typing to the screen with printChar(), safely processes Backspace (0x8),
+ * and stops on Enter (0xd), terminating the buffer with 0xd, 0xa, and 0x0. */
+void readString(char* line)
+{
+	/* bcc enforces early C syntax: all local variables must be declared at
+	 * the very top of the function block before any executable statements. */
+	int i;  /* Tracks the current write position in the line array */
+	char c; /* Holds the ASCII code of the key most recently pressed */
+
+	i = 0;
+
+	/* Keep reading keys until Enter (0xd) triggers a return */
+	while (1)
+	{
+		/* Trigger BIOS keyboard interrupt 0x16 with AX = 0 (AH = 0 waits
+		 * for a keypress and returns its ASCII value in AL). The assembly
+		 * _interrupt routine zeroes AH before returning, so c receives AL. */
+		c = interrupt(0x16, 0, 0, 0, 0);
+
+		if (c == 0xd) /* User pressed Enter (ASCII Carriage Return) */
+		{
+			/* Echo both Carriage Return (0xd) and Line Feed (0xa) so the
+			 * BIOS cursor moves back to column 0 and down to the next line. */
+			printChar(0xd);
+			printChar(0xa);
+
+			/* Store 0xd, 0xa, and the null terminator (0x0) at the end of
+			 * the array so printString() knows where to stop and outputs a
+			 * clean line break when echoing the string back. */
+			line[i] = 0xd;
+			line[i + 1] = 0xa;
+			line[i + 2] = 0x0;
+
+			return;
+		}
+		else if (c == 0x8) /* User pressed Backspace (ASCII 0x8) */
+		{
+			/* Only process Backspace if at least one character is stored.
+			 * This prevents two bugs: decrementing i below 0 (writing into
+			 * invalid memory) and visually erasing prompt text on screen.*/
+			if (i > 0)
+			{
+				i--;            /* Discard the previous character in the array */
+				printChar(0x8); /* Move cursor left onto the character to erase */
+				printChar(' '); /* Overwrite it with a blank space on screen */
+				printChar(0x8); /* Move cursor left again into the cleared slot */
+			}
+		}
+		else /* Any regular character */
+		{
+			/* Bounds guard for an 80-byte buffer (indices 0 through 79).
+			 * Capping typed characters at index 76 reserves slots 77, 78,
+			 * and 79 for 0xd, 0xa, and 0x0 so the array can never overflow. */
+			if (i < 77)
+			{
+				line[i] = c;  /* Save the typed character into the buffer */
+				printChar(c); /* Echo it to the screen via BIOS int 0x10 */
+				i++;          /* Advance to the next free slot */
+			}
+		}
+	}
+}
+
+/* readSector implementation:
+ * Uses BIOS disk interrupt 0x13 to read a single 512-byte sector from
+ * Hard Disk C into the caller's buffer array. */
+void readSector(char* buffer, int sector)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	int ah; /* BIOS function code: 2 = read sector */
+	int al; /* Number of sectors to read: 1 */
+	int ch; /* Track (cylinder) number: 0 for our disk */
+	int cl; /* Relative sector number: sector + 1 (BIOS sectors start at 1) */
+	int dh; /* Head number: 0 for our disk */
+	int dl; /* Device number: 0x80 = Hard Disk C */
+	int ax; /* Combined 16-bit AX register (AH in high byte, AL in low byte) */
+	int cx; /* Combined 16-bit CX register (CH in high byte, CL in low byte) */
+	int dx; /* Combined 16-bit DX register (DH in high byte, DL in low byte) */
+
+	ah = 2;
+	al = 1;
+	ch = 0;
+	cl = sector + 1;
+	dh = 0;
+	dl = 0x80;
+
+	/* Pack each 8-bit register pair into its 16-bit register (high * 256 + low) */
+	ax = ah * 256 + al;
+	cx = ch * 256 + cl;
+	dx = dh * 256 + dl;
+
+	/* Invoke BIOS interrupt 0x13; buffer address is passed in BX */
+	interrupt(0x13, ax, buffer, cx, dx);
+}
+
+/* handleInterrupt21 implementation:
+ * System call dispatcher invoked by _interrupt21ServiceRoutine in kernel.asm.
+ * Reads the service number in ax and routes to the matching kernel function:
+ *   ax == 0 : printString  (bx = address of null-terminated string)
+ *   ax == 1 : readString   (bx = address of 80+ byte input buffer)
+ *   ax == 2 : readSector   (bx = address of 512+ byte buffer, cx = sector #)
+ *   ax >= 3 : prints an error message for unsupported service numbers */
+void handleInterrupt21(int ax, int bx, int cx, int dx)
+{
+	if (ax == 0)
+	{
+		/* Cast int bx to char* to match the printString prototype in bcc */
+		printString((char*)bx);
+	}
+	else if (ax == 1)
+	{
+		/* Read a line from the keyboard into the buffer address in bx */
+		readString((char*)bx);
+	}
+	else if (ax == 2)
+	{
+		/* Read disk sector cx into the 512-byte buffer address in bx */
+		readSector((char*)bx, cx);
+	}
+	else
+	{
+		/* Handles ax >= 3 (and any invalid negative service codes) */
+		printString("Error: invalid interrupt 0x21 call");
+	}
+}
