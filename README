@@ -1,0 +1,124 @@
+OS Project B - System Calls
+Author: TC Connors
+Course: COMP350 - Operating Systems (Fall 2026)
+Base Reference: Dr. Margaret Black's "Build an Operating System from Scratch"
+
+1. WHAT WAS DONE - I followed the instructions.
+
+This project extends the 16-bit x86 bootloader and C kernel from Project A by
+implementing BIOS-backed I/O functions and exposing them through a custom
+software interrupt (0x21) system call interface. All C code follows early C
+(bcc -ansi) syntax with main() positioned as the first function in kernel.c.
+
+Step 1 - Screen Output (BIOS Interrupt 0x10):
+  Enabled the assembly _interrupt routine in kernel.asm. Implemented
+  printChar(char c) using BIOS interrupt 0x10 (AH = 0x0E, AL = character) and
+  printString(char* chars) to print null-terminated (0x0) character arrays.
+  Verified in main() alongside the putInMemory 't' test by printing
+  "Hello World".
+
+Step 2 - Keyboard Input (BIOS Interrupt 0x16):
+  Implemented readString(char* line) using BIOS interrupt 0x16 (AX = 0) to
+  capture keystrokes into an 80-byte buffer and echo them via printChar().
+  Added Backspace (0x8) handling with an index guard (i > 0) to prevent array
+  underflow or erasing prompt text, visually clearing characters with
+  backspace, space, backspace. Added Enter (0xd) handling to echo CR/LF
+  (0xd, 0xa), terminate the string with 0xd, 0xa, 0x0, and guard buffer
+  bounds (i < 77) against overflow. Verified in main() with an interactive
+  prompt and echo.
+
+Step 3 - Disk Sector Read (BIOS Interrupt 0x13):
+  Implemented readSector(char* buffer, int sector) using BIOS interrupt 0x13
+  with AH = 2 (read), AL = 1 (one sector), BX = buffer, CH = 0 (track),
+  CL = sector + 1 (relative sector), DH = 0 (head), and DL = 0x80
+  (Hard Disk C). Created message.txt containing the required test string and
+  wrote it to sector 30 of diskc.img using dd. Verified in main() by reading
+  sector 30 into a 512-byte buffer and printing it, then added the dd command
+  to compile.sh.
+
+Step 4 - Custom Interrupt 0x21 Setup:
+  Uncommented .global _makeInterrupt21, .extern _handleInterrupt21,
+  _makeInterrupt21, and _interrupt21ServiceRoutine in kernel.asm so
+  makeInterrupt21() registers the service routine at interrupt vector 0x00084
+  (21 * 4) and passes AX, BX, CX, and DX to C. Implemented handleInterrupt21()
+  in kernel.c and verified custom interrupt execution by printing
+  "Hello Middle Earth".
+
+Step 5 - Interrupt 0x21 System Call Dispatcher:
+  Expanded handleInterrupt21(int ax, int bx, int cx, int dx) to route calls
+  based on AX:
+    - AX = 0: printString((char*)bx)
+    - AX = 1: readString((char*)bx)
+    - AX = 2: readSector((char*)bx, cx)
+    - AX >= 3 (or invalid): prints an error message
+  Updated main() to print "Hello Middle Earth" via interrupt(0x21, 0, ...),
+  then read a second line via interrupt(0x21, 1, line, 0, 0) and echo it back
+  via interrupt(0x21, 0, line, 0, 0) before halting in while (1){}.
+
+Build Script (compile.sh):
+  Automates zeroing diskc.img (1000 512-byte sectors), writing bootload to
+  sector 0, assembling kernel.asm (as86), compiling kernel.c (bcc -ansi),
+  linking kernel (ld86), writing kernel starting at sector 3, and writing
+  message.txt to sector 30.
+
+2. HOW TO VERIFY IT
+
+Prerequisites:
+  - To run the included disk image: Java and EmuMaker86 (simulator.jar), or a
+    compatible x86 simulator such as Bochs.
+  - To rebuild from source (optional): A Linux environment with as86, bcc,
+    ld86, and dd installed.
+
+Step A - Extract the Archive:
+  1. Place TC_Connors_ProjectB.tar in an empty working directory and extract it:
+       tar -xvf TC_Connors_ProjectB.tar
+  2. Confirm the extracted files include kernel.c, kernel.asm, bootload,
+     bootload.asm, compile.sh, message.txt, diskc.img, and this README.
+Step B - Rebuild from Source (Optional):
+  A pre-built diskc.img is already included in the archive. To verify a clean
+  rebuild from source:
+  1. Ensure compile.sh has execute permission and run it:
+       chmod +x compile.sh
+       ./compile.sh
+  2. Confirm as86, bcc, and ld86 produce no errors or warnings, and that dd
+     prints four transfer blocks:
+       - Zeroing diskc.img (1000 sectors of 512 bytes)
+       - Writing bootload to sector 0
+       - Writing the linked kernel starting at sector 3
+       - Writing message.txt to sector 30
+
+Step C - Boot and Verify in EmuMaker86:
+  1. Start EmuMaker86 (java -jar simulator.jar).
+  2. Load the extracted diskc.img as Hard Disk C with geometry:
+       Cylinders: 63 | Heads: 255 | Sectors: 1000
+  3. Click "Boot Disk C", then click inside "The Screen" window so the
+     simulator captures keyboard input.
+  4. Verify each stage executes in sequence:
+     - Step 1 (Video Output - int 0x10):
+       Row 0, Column 0 changes from 'P' to 't' ("tlex86/Bochs") via
+       putInMemory, and "Hello World" prints below "Booting from Hard Disk...".
+     - Step 2 (Keyboard Input - int 0x16):
+       "Enter a line: " appears on the next line. Typed characters echo to the
+       screen; pressing Backspace erases typed characters without erasing the
+       prompt or underflowing; pressing Enter echoes the line back on the
+       following line.
+     - Step 3 (Disk Sector Read - int 0x13):
+       Directly underneath the echoed line, the contents of sector 30
+       (message.txt) print:
+       "If this message prints out, then your readSector function is working correctly!"
+     - Steps 4 and 5 (Custom Interrupt 0x21 - AX = 0):
+       "Hello Middle Earth" prints on the next line via
+       interrupt(0x21, 0, "Hello Middle Earth", 0, 0).
+     - Step 5 (Interrupt 0x21 Input and Echo - AX = 1, AX = 0):
+       The cursor waits on a blank line beneath "Hello Middle Earth". Type a
+       second phrase (testing Backspace as desired) and press Enter. The input
+       echoes back on the next line via interrupt 0x21, after which the kernel
+       halts cleanly in while (1){} while the simulator remains running without
+       crashing.
+
+Step D - Source Inspection (Additional Interrupt 0x21 Branches):
+  In kernel.c, handleInterrupt21(int ax, int bx, int cx, int dx) also
+  implements AX = 2 (readSector) and the AX >= 3 error-message branch as
+  specified in Step 5. These can be verified directly in kernel.c or by
+  invoking interrupt(0x21, 2, buffer, 30, 0) and interrupt(0x21, 3, 0, 0, 0)
+  from main().
