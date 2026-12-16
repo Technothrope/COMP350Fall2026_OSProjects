@@ -40,11 +40,15 @@ void writeSector(char*, int);
  * Deletes a file by zeroing the first byte of its Directory entry and
  * freeing all of its allocated sectors in the Disk Map. */
 void deleteFile(char*);
+/* Prototype for Project D, Step 4:
+ * Writes numberOfSectors 512-byte sectors from buffer to diskc.img under filename. */
+void writeFile(char*, char*, int);
 
 main()
 {
 	/* Initialize interrupt 0x21 vector and execute shell via AX = 4 */
 	makeInterrupt21();
+	/* interrupt(0x21, 8, "this is a test message", "testmg", 3); test from D, step 4 */
 	interrupt(0x21, 4, "shell", 0, 0);
 
 	/* executeProgram does not return when shell is found and launched */
@@ -188,7 +192,8 @@ void readSector(char* buffer, int sector)
  *   ax == 5 : terminate      (terminates the current user program)
  *   ax == 6 : writeSector   (bx = address of 512+ byte buffer , cx = sector # )
  *   ax == 7 : deleteFile     (bx = address of filename string)
- *   ax >= 8 : prints an error message for unsupported service numbers */
+ *   ax == 8 : writeFile      (bx = buffer, cx = filename, dx = # of sectors)
+ *   ax >= 9 : prints an error message for unsupported service numbers */
 void handleInterrupt21(int ax, int bx, int cx, int dx)
 {
 	if (ax == 0)
@@ -231,9 +236,14 @@ void handleInterrupt21(int ax, int bx, int cx, int dx)
 		/* Delete the file named at address bx from Directory and Disk Map */
 		deleteFile((char*)bx);
 	}
+	else if (ax == 8)
+	{
+		/* Write dx sectors from buffer bx to disk under filename cx */
+		writeFile((char*)bx, (char*)cx, dx);
+	}
 	else
 	{
-		/* Handles ax >= 8 (and any invalid negative service codes) */
+		/* Handles ax >= 9 (and any invalid negative service codes) */
 		printString("Error: invalid interrupt 0x21 call");
 	}
 }
@@ -449,3 +459,119 @@ void deleteFile(char* filename)
 		}
 	}
 }
+
+/* writeFile implementation (Project D, Step 4):
+ * Allocates a free Directory entry and numberOfSectors free Map sectors
+ * (starting at sector 3), writes 512-byte chunks from buffer to those sectors,
+ * zeros any unused sector slots in the Directory entry, and saves the updated
+ * Map (sector 1) and Directory (sector 2) back to diskc.img.
+ *
+ * TODO (Future API Cleanup):
+ * - Parameter order currently follows the Project D AX = 8 specification
+ *   (buffer, filename, numberOfSectors), which is reversed relative to
+ *   readFile(filename, buffer, &sectorsRead). Standardize readFile and
+ *   writeFile to share a consistent argument order (target filename first,
+ *   data buffer second, sector count third) in a future revision.
+ * - Audit other kernel functions and interrupt 0x21 services (such as
+ *   readSector/writeSector, deleteFile, and status/error returns) to align
+ *   with modern, consistent API design practices. */
+void writeFile(char* buffer, char* filename, int numberOfSectors)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	char map[512];
+	char dir[512];
+	int dirEntry;
+	int foundDir;
+	int endOfName;
+	int i;
+	int sector;
+	int foundSector;
+
+	/* A 32-byte directory entry holds at most 26 sector numbers (bytes 6..31) */
+	if (numberOfSectors > 26)
+	{
+		numberOfSectors = 26;
+	}
+
+	/* Step 1: Load the Disk Map (sector 1) and Directory (sector 2) */
+	readSector(map, 1);
+	readSector(dir, 2);
+
+	/* Step 2: Find a free directory entry (first byte == '\0') */
+	foundDir = 0;
+	for (dirEntry = 0; dirEntry < 512; dirEntry = dirEntry + 32)
+	{
+		if (dir[dirEntry] == 0x0)
+		{
+			foundDir = 1;
+			break;
+		}
+	}
+
+	/* Return without modifying disk if the Directory is full */
+	if (foundDir == 0)
+	{
+		return;
+	}
+
+	/* Step 3: Copy up to 6 bytes of filename and pad remaining bytes with '\0' */
+	endOfName = 0;
+	for (i = 0; i < 6; i++)
+	{
+		if (endOfName == 0 && filename[i] == 0x0)
+		{
+			endOfName = 1;
+		}
+
+		if (endOfName == 1)
+		{
+			dir[dirEntry + i] = 0x0;
+		}
+		else
+		{
+			dir[dirEntry + i] = filename[i];
+		}
+	}
+
+	/* Steps 4-7: Allocate and write each sector of the file */
+	for (i = 0; i < numberOfSectors; i++)
+	{
+		/* Step 4: Find a free sector in Map starting at 3 (max 255 for 1-byte entries) */
+		foundSector = 0;
+		for (sector = 3; sector < 256; sector++)
+		{
+			if (map[sector] == 0x0)
+			{
+				foundSector = 1;
+				break;
+			}
+		}
+
+		/* Return without committing Map/Directory if no free sectors remain */
+		if (foundSector == 0)
+		{
+			return;
+		}
+
+		/* Step 5: Mark the sector as used (0xFF) in the Map */
+		map[sector] = 0xFF;
+
+		/* Step 6: Record the sector number in the file's Directory entry */
+		dir[dirEntry + 6 + i] = sector;
+
+		/* Step 7: Write 512 bytes from buffer to the allocated sector */
+		writeSector(buffer, sector);
+		buffer = buffer + 512;
+	}
+
+	/* Step 8: Zero out any remaining unused sector slots in the Directory entry */
+	for (i = numberOfSectors; i < 26; i++)
+	{
+		dir[dirEntry + 6 + i] = 0x0;
+	}
+
+	/* Step 9: Write the updated Map (sector 1) and Directory (sector 2) back to disk */
+	writeSector(map, 1);
+	writeSector(dir, 2);
+}
+
