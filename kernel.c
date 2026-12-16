@@ -33,6 +33,13 @@ void launchProgram(int);
 /* Prototype for Project C, Step 3:
  * Terminates the currently running user program. */
 void terminate();
+/* Prototype for Project D, Step 1:
+ * Writes 512 bytes from buffer to the specified disk sector via BIOS int 0x13. */
+void writeSector(char*, int);
+/* Prototype for Project D, Step 3:
+ * Deletes a file by zeroing the first byte of its Directory entry and
+ * freeing all of its allocated sectors in the Disk Map. */
+void deleteFile(char*);
 
 main()
 {
@@ -179,7 +186,9 @@ void readSector(char* buffer, int sector)
  *   ax == 3 : readFile     (bx = filename, cx = buffer, dx = &sectorsRead)
  *   ax == 4 : executeProgram (bx = address of program name string)
  *   ax == 5 : terminate      (terminates the current user program)
- *   ax >= 6 : prints an error message for unsupported service numbers */
+ *   ax == 6 : writeSector   (bx = address of 512+ byte buffer , cx = sector # )
+ *   ax == 7 : deleteFile     (bx = address of filename string)
+ *   ax >= 8 : prints an error message for unsupported service numbers */
 void handleInterrupt21(int ax, int bx, int cx, int dx)
 {
 	if (ax == 0)
@@ -199,19 +208,32 @@ void handleInterrupt21(int ax, int bx, int cx, int dx)
 	}
 	else if (ax == 3)
 	{
+		/* Search directory for filename bx and load sectors into buffer cx */
 		readFile((char*)bx, (char*)cx, (int*)dx);
 	}
 	else if (ax == 4)
 	{
+		/* Load program bx into segment 0x2000 and transfer execution */
 		executeProgram((char*)bx);
 	}
 	else if (ax == 5)
 	{
+		/* Terminate current user program and reload the shell */
 		terminate();
+	}
+	else if (ax == 6)
+	{
+		/* Write the 512-byte buffer at address bx to disk sector cx */
+		writeSector((char*)bx, cx);
+	}
+	else if (ax == 7)
+	{
+		/* Delete the file named at address bx from Directory and Disk Map */
+		deleteFile((char*)bx);
 	}
 	else
 	{
-		/* Handles ax >= 6 (and any invalid negative service codes) */
+		/* Handles ax >= 8 (and any invalid negative service codes) */
 		printString("Error: invalid interrupt 0x21 call");
 	}
 }
@@ -307,7 +329,7 @@ void executeProgram(char* name)
 	}
 }
 
-/* terminate implementation (Project C, Step 3):
+/* terminate implementation:
  * Reloads and executes the shell when a user program calls syscall(5).
  * Builds "shell" in a local array so it does not depend on data memory
  * belonging to the exiting user program. */
@@ -324,4 +346,106 @@ void terminate()
 	shellname[5] = '\0';
 
 	executeProgram(shellname);
+}
+
+/* writeSector implementation:
+ * Uses BIOS disk interrupt 0x13 (AH = 3) to write a single 512-byte sector
+ * from the caller's buffer array onto Hard Disk C. */
+void writeSector(char* buffer, int sector)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	int ah; /* BIOS function code: 3 = write sector */
+	int al; /* Number of sectors to write: 1 */
+	int ch; /* Track (cylinder) number: 0 for our disk */
+	int cl; /* Relative sector number: sector + 1 (BIOS sectors start at 1) */
+	int dh; /* Head number: 0 for our disk */
+	int dl; /* Device number: 0x80 = Hard Disk C */
+	int ax; /* Combined 16-bit AX register (AH in high byte, AL in low byte) */
+	int cx; /* Combined 16-bit CX register (CH in high byte, CL in low byte) */
+	int dx; /* Combined 16-bit DX register (DH in high byte, DL in low byte) */
+
+	ah = 3;
+	al = 1;
+	ch = 0;
+	cl = sector + 1;
+	dh = 0;
+	dl = 0x80;
+
+	/* Pack each 8-bit register pair into its 16-bit register (high * 256 + low) */
+	ax = ah * 256 + al;
+	cx = ch * 256 + cl;
+	dx = dh * 256 + dl;
+
+	/* Invoke BIOS interrupt 0x13; source buffer address is passed in BX */
+	interrupt(0x13, ax, buffer, cx, dx);
+}
+
+/* deleteFile implementation:
+ * Loads the Disk Map (sector 1) and Directory (sector 2), searches for a
+ * 6-character match with filename, sets the first byte of the matching
+ * directory entry to '\0', frees each listed sector in map[], and writes
+ * both updated sectors back to diskc.img. */
+void deleteFile(char* filename)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	char dir[512];
+	char map[512];
+	int fileentry;
+	int i;
+	int match;
+	int sector;
+
+	/* Step 1: Load the Disk Map (sector 1) and Directory (sector 2) */
+	readSector(map, 1);
+	readSector(dir, 2);
+
+	/* Step 2: Search all 16 directory entries (32 bytes per entry) */
+	for (fileentry = 0; fileentry < 512; fileentry = fileentry + 32)
+	{
+		/* Skip empty or already deleted directory slots */
+		if (dir[fileentry] == 0)
+		{
+			continue;
+		}
+
+		/* Compare up to 6 filename characters against bytes 0..5 of the entry */
+		match = 1;
+		for (i = 0; i < 6; i++)
+		{
+			if (filename[i] != dir[fileentry + i])
+			{
+				match = 0;
+				break;
+			}
+			/* Stop early if both strings hit their null terminator before 6 chars */
+			if (filename[i] == 0)
+			{
+				break;
+			}
+		}
+
+		/* If found, mark deleted, free its sectors in the Map, and save to disk */
+		if (match == 1)
+		{
+			/* Step 3: Set the first byte of the filename to '\0' */
+			dir[fileentry] = 0x0;
+
+			/* Step 4: Set each sector's corresponding Map byte to 0 */
+			for (i = 6; i < 32; i++)
+			{
+				/* Mask with 0xff so bcc signed chars >= 128 stay positive */
+				sector = dir[fileentry + i] & 0xff;
+				if (sector == 0)
+				{
+					break;
+				}
+				map[sector] = 0x0;
+			}
+
+			/* Step 5: Write updated Map (sector 1) and Directory (sector 2) back */
+			writeSector(map, 1);
+			writeSector(dir, 2);
+			return;
+		}
+	}
 }
