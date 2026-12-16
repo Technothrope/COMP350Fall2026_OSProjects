@@ -33,6 +33,9 @@ void launchProgram(int);
 /* Prototype for Project C, Step 3:
  * Terminates the currently running user program. */
 void terminate();
+/* Prototype for Project D, Step 1:
+ * Writes 512 bytes from buffer to the specified disk sector via BIOS int 0x13. */
+void writeSector(char*, int);
 
 main()
 {
@@ -179,7 +182,8 @@ void readSector(char* buffer, int sector)
  *   ax == 3 : readFile     (bx = filename, cx = buffer, dx = &sectorsRead)
  *   ax == 4 : executeProgram (bx = address of program name string)
  *   ax == 5 : terminate      (terminates the current user program)
- *   ax >= 6 : prints an error message for unsupported service numbers */
+ *   ax == 6 : writeSector   (bx = address of 512+ byte buffer , cx = sector # )
+ *   ax >= 7 : prints an error message for unsupported service numbers */
 void handleInterrupt21(int ax, int bx, int cx, int dx)
 {
 	if (ax == 0)
@@ -199,19 +203,27 @@ void handleInterrupt21(int ax, int bx, int cx, int dx)
 	}
 	else if (ax == 3)
 	{
+		/* Search directory for filename bx and load sectors into buffer cx */
 		readFile((char*)bx, (char*)cx, (int*)dx);
 	}
 	else if (ax == 4)
 	{
+		/* Load program bx into segment 0x2000 and transfer execution */
 		executeProgram((char*)bx);
 	}
 	else if (ax == 5)
 	{
+		/* Terminate current user program and reload the shell */
 		terminate();
+	}
+	else if (ax == 6)
+	{
+		/* Write the 512-byte buffer at address bx to disk sector cx */
+		writeSector((char*)bx, cx);
 	}
 	else
 	{
-		/* Handles ax >= 6 (and any invalid negative service codes) */
+		/* Handles ax >= 7 (and any invalid negative service codes) */
 		printString("Error: invalid interrupt 0x21 call");
 	}
 }
@@ -324,4 +336,36 @@ void terminate()
 	shellname[5] = '\0';
 
 	executeProgram(shellname);
+}
+
+/* writeSector implementation (Project D, Step 1):
+ * Uses BIOS disk interrupt 0x13 (AH = 3) to write a single 512-byte sector
+ * from the caller's buffer array onto Hard Disk C. */
+void writeSector(char* buffer, int sector)
+{
+	/* bcc requires all local variable declarations at the top of the function */
+	int ah; /* BIOS function code: 3 = write sector */
+	int al; /* Number of sectors to write: 1 */
+	int ch; /* Track (cylinder) number: 0 for our disk */
+	int cl; /* Relative sector number: sector + 1 (BIOS sectors start at 1) */
+	int dh; /* Head number: 0 for our disk */
+	int dl; /* Device number: 0x80 = Hard Disk C */
+	int ax; /* Combined 16-bit AX register (AH in high byte, AL in low byte) */
+	int cx; /* Combined 16-bit CX register (CH in high byte, CL in low byte) */
+	int dx; /* Combined 16-bit DX register (DH in high byte, DL in low byte) */
+
+	ah = 3;
+	al = 1;
+	ch = 0;
+	cl = sector + 1;
+	dh = 0;
+	dl = 0x80;
+
+	/* Pack each 8-bit register pair into its 16-bit register (high * 256 + low) */
+	ax = ah * 256 + al;
+	cx = ch * 256 + cl;
+	dx = dh * 256 + dl;
+
+	/* Invoke BIOS interrupt 0x13; source buffer address is passed in BX */
+	interrupt(0x13, ax, buffer, cx, dx);
 }
