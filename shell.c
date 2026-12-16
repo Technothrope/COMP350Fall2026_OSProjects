@@ -20,6 +20,8 @@ main()
 	int j;
 	int sectorCount;
 	int tens;
+	/* Project D, Step 5 variable for the copy command */
+	int arg2;
 
 	while (1)
 	{
@@ -147,6 +149,53 @@ main()
 		{
 			/* Delete the requested file starting at line + 4 (AX = 7 -> deleteFile) */
 			syscall(7, line + 4, 0, 0);
+		}
+		/* Project D, Step 5: Check for "copy <filename1> <filename2>" */
+		else if (line[0] == 'c' && line[1] == 'o' && line[2] == 'p' && line[3] == 'y' && line[4] == ' ')
+		{
+			/* Find the space separating filename1 and filename2 */
+			arg2 = 0;
+			for (i = 5; i < 80; i++)
+			{
+				if (line[i] == 0x0)
+				{
+					break;
+				}
+				if (line[i] == ' ')
+				{
+					/* Null-terminate filename1 in place */
+					line[i] = 0x0;
+					arg2 = i + 1;
+					break;
+				}
+			}
+
+			/* Skip any extra spaces before filename2 */
+			while (arg2 > 0 && arg2 < 80 && line[arg2] == ' ')
+			{
+				arg2++;
+			}
+
+			/* Require both filename1 and filename2 to be present */
+			if (line[5] != 0x0 && arg2 > 0 && arg2 < 80 && line[arg2] != 0x0)
+			{
+				/* Read filename1 into buffer (AX = 3: BX=filename, CX=buffer, DX=&sectorsRead) */
+				syscall(3, line + 5, buffer, &sectorsRead);
+
+				if (sectorsRead > 0)
+				{
+					/* Write buffer to filename2 (AX = 8: BX=buffer, CX=filename, DX=sectors) */
+					syscall(8, buffer, line + arg2, sectorsRead);
+				}
+				else
+				{
+					syscall(0, "File not found\r\n", 0, 0);
+				}
+			}
+			else
+			{
+				syscall(0, "Bad Command!\r\n", 0, 0);
+			}
 		}
 		else
 		{
