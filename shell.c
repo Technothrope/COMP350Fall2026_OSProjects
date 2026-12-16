@@ -142,6 +142,12 @@ main()
 				}
 			}
 		}
+		/* Project D, Step 3: Check for "del <filename>" */
+		else if (line[0] == 'd' && line[1] == 'e' && line[2] == 'l' && line[3] == ' ')
+		{
+			/* Delete the requested file starting at line + 4 (AX = 7 -> deleteFile) */
+			syscall(7, line + 4, 0, 0);
+		}
 		else
 		{
 			/* Report unrecognized commands */
